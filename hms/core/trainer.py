@@ -108,6 +108,9 @@ class TrainingConfig:
     var_floor_ratio: float = 1e-3
     training_method: str = "viterbi"    # "viterbi" | "baum_welch"
     n_iterations: int = 5
+    early_stopping: bool = True
+    min_iterations: int = 2
+    convergence_tol: float = 1e-4
     normalize_scale: bool = True
     seed: int = 0
     allow_skip: bool = False
@@ -143,7 +146,8 @@ class TrainingConfig:
     pitch_conditioning_bin_size: int = DEFAULT_BIN_SIZE
 
     def __post_init__(self) -> None:
-        numeric_values = (self.n_iterations, self.min_phoneme_frames,
+        numeric_values = (self.n_iterations, self.min_iterations,
+                          self.convergence_tol, self.min_phoneme_frames,
                           self.var_floor_ratio, self.fs, self.frame_period,
                           self.n_mcep, self.n_band, self.default_note,
                           self.pitch_variation, self.duration_variance_scale)
@@ -170,8 +174,18 @@ class TrainingConfig:
                                 "mlsa"):
             raise ValueError("vocoder must be auto, native, pyworld, builtin "
                              "or mlsa")
-        if self.n_iterations < 1:
-            raise ValueError("n_iterations must be at least 1")
+        if isinstance(self.n_iterations, (bool, np.bool_)) \
+                or int(self.n_iterations) != self.n_iterations \
+                or self.n_iterations < 1:
+            raise ValueError("n_iterations must be an integer of at least 1")
+        if not isinstance(self.early_stopping, (bool, np.bool_)):
+            raise ValueError("early_stopping must be boolean")
+        if isinstance(self.min_iterations, (bool, np.bool_)) \
+                or int(self.min_iterations) != self.min_iterations \
+                or self.min_iterations < 1:
+            raise ValueError("min_iterations must be an integer of at least 1")
+        if not np.isfinite(self.convergence_tol) or self.convergence_tol < 0:
+            raise ValueError("convergence_tol must be finite and non-negative")
         if self.min_phoneme_frames < 1:
             raise ValueError("min_phoneme_frames must be at least 1")
         if self.var_floor_ratio < 0 or not np.isfinite(self.var_floor_ratio):
@@ -316,6 +330,18 @@ class Trainer:
         self.log = log or (lambda message: None)
         self.spec: Optional[FeatureSpec] = None
         self._vocoder = None
+
+    @staticmethod
+    def _training_summary(hmm: LeftToRightHMM) -> str:
+        diagnostics = hmm.training_diagnostics
+        summary = (f"{diagnostics.get('iterations_performed', 0)}/"
+                   f"{diagnostics.get('max_iterations', 0)} iterations, "
+                   f"{diagnostics.get('method', 'unknown')}, "
+                   f"converged={bool(diagnostics.get('converged', False))}")
+        likelihood = diagnostics.get("final_log_likelihood")
+        if likelihood is not None:
+            summary += f", final log-likelihood={float(likelihood):.6g}"
+        return summary
 
     # -- setup -------------------------------------------------------------
 
@@ -662,13 +688,17 @@ class Trainer:
             hmm.train(sequences, n_components=definition.n_components,
                       covariance_type=config.covariance_type,
                       n_iterations=config.n_iterations,
+                      early_stopping=config.early_stopping,
+                      min_iterations=config.min_iterations,
+                      convergence_tol=config.convergence_tol,
                       var_floor_ratio=config.var_floor_ratio,
                       seed=config.seed, method=config.training_method,
                       voiced=voiced.get(phone))
             hmms[phone] = hmm
             self.log(f"  {phone:8s} {n_states} states x "
                      f"{definition.n_components} comp, {n_frames} frames, "
-                     f"{hmm.n_free_params} params")
+                     f"{hmm.n_free_params} params; "
+                     f"{self._training_summary(hmm)}")
         return hmms
 
     def build_backoff(self, features: Dict[str, List[np.ndarray]],
@@ -720,6 +750,9 @@ class Trainer:
                 sequences, n_components=n_components,
                 covariance_type=self.config.covariance_type,
                 n_iterations=self.config.n_iterations,
+                early_stopping=self.config.early_stopping,
+                min_iterations=self.config.min_iterations,
+                convergence_tol=self.config.convergence_tol,
                 var_floor_ratio=self.config.var_floor_ratio,
                 seed=self.config.seed + 10_000 * class_index,
                 method=self.config.training_method,
@@ -727,7 +760,8 @@ class Trainer:
             backoff[klass] = hmm
             self.log(f"  backoff {klass:20s} {n_states} states x "
                      f"{hmm.states[0].gmm.n_components} comp, "
-                     f"{total_frames} pooled frames")
+                     f"{total_frames} pooled frames; "
+                     f"{self._training_summary(hmm)}")
         return backoff
 
     # -- stage 3b: optional sparse phoneme contexts ------------------------
@@ -868,6 +902,9 @@ class Trainer:
             hmm.train(sequences, n_components=n_components,
                       covariance_type=config.covariance_type,
                       n_iterations=config.n_iterations,
+                      early_stopping=config.early_stopping,
+                      min_iterations=config.min_iterations,
+                      convergence_tol=config.convergence_tol,
                       var_floor_ratio=config.var_floor_ratio,
                       seed=seed_base + position,
                       method=config.training_method, voiced=voiced)
@@ -888,7 +925,8 @@ class Trainer:
             self.log(f"  context {key:18s} ({entry['kind']}) "
                      f"{hmm.n_states} states x "
                      f"{hmm.states[0].gmm.n_components} comp, "
-                     f"{total_frames} frames / {len(sequences)} occ")
+                     f"{total_frames} frames / {len(sequences)} occ; "
+                     f"{self._training_summary(hmm)}")
         return contexts, index
 
     def build_global_backoff(self, features: Dict[str, List[np.ndarray]],
@@ -922,12 +960,16 @@ class Trainer:
         hmm.train(pooled, n_components=1,
                   covariance_type=self.config.covariance_type,
                   n_iterations=self.config.n_iterations,
+                  early_stopping=self.config.early_stopping,
+                  min_iterations=self.config.min_iterations,
+                  convergence_tol=self.config.convergence_tol,
                   var_floor_ratio=self.config.var_floor_ratio,
                   seed=seed, method=self.config.training_method,
                   voiced=pooled_voiced)
         self.log(f"  global backoff         {hmm.n_states} states x "
                  f"{hmm.states[0].gmm.n_components} comp, "
-                 f"{total_frames} pooled frames")
+                 f"{total_frames} pooled frames; "
+                 f"{self._training_summary(hmm)}")
         return hmm
 
     # -- stage 3c: optional pitch-conditioned acoustic models --------------
@@ -1124,6 +1166,9 @@ class Trainer:
             hmm.train(sequences, n_components=n_components,
                       covariance_type=config.covariance_type,
                       n_iterations=config.n_iterations,
+                      early_stopping=config.early_stopping,
+                      min_iterations=config.min_iterations,
+                      convergence_tol=config.convergence_tol,
                       var_floor_ratio=config.var_floor_ratio,
                       seed=seed_base + position,
                       method=config.training_method, voiced=voiced)
@@ -1152,7 +1197,8 @@ class Trainer:
             self.log(f"  pitch {unit:18s} bin {pitch:<3d} "
                      f"(MIDI {low:3d}-{high:3d}) {hmm.n_states} states x "
                      f"{hmm.states[0].gmm.n_components} comp, "
-                     f"{total_frames} frames / {len(sequences)} occ")
+                     f"{total_frames} frames / {len(sequences)} occ; "
+                     f"{self._training_summary(hmm)}")
         return models, index
 
     # -- stage 4: duration and pitch ---------------------------------------

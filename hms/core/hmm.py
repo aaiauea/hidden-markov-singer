@@ -100,6 +100,8 @@ class LeftToRightHMM:
         self.states: List[Optional[HMMState]] = [None] * self.n_states
         self.self_loops: np.ndarray = np.full(self.n_states, DEFAULT_SELF_LOOP)
         self.dim: Optional[int] = None
+        # Runtime-only diagnostics; deliberately excluded from model arrays.
+        self.training_diagnostics: Dict[str, object] = {}
 
     # -- structure ---------------------------------------------------------
 
@@ -370,7 +372,9 @@ class LeftToRightHMM:
               covariance_type: str = "diag", n_iterations: int = 5,
               var_floor_ratio: float = DEFAULT_VAR_FLOOR, seed: int = 0,
               method: str = "viterbi",
-              voiced: Optional[Sequence[np.ndarray]] = None) -> None:
+              voiced: Optional[Sequence[np.ndarray]] = None,
+              early_stopping: bool = False, min_iterations: int = 2,
+              convergence_tol: float = 1e-4) -> None:
         """Train on every labelled occurrence of this phoneme.
 
         ``sequences`` holds one (T_i, D) frame matrix per occurrence, already
@@ -381,8 +385,26 @@ class LeftToRightHMM:
             raise ValueError("no training sequences given")
         if method not in ("viterbi", "baum_welch"):
             raise ValueError(f"unknown training method {method!r}")
+        if not isinstance(early_stopping, (bool, np.bool_)):
+            raise ValueError("early_stopping must be boolean")
+        if isinstance(min_iterations, (bool, np.bool_)) or int(min_iterations) != min_iterations \
+                or min_iterations < 1:
+            raise ValueError("min_iterations must be an integer of at least 1")
+        if not np.isfinite(convergence_tol) or convergence_tol < 0:
+            raise ValueError("convergence_tol must be finite and non-negative")
+        max_iterations = max(1, int(n_iterations))
+        min_iterations = int(min_iterations)
+        self.training_diagnostics = {
+            "iterations_performed": 0,
+            "max_iterations": max_iterations,
+            "converged": False,
+            "method": method,
+            "final_log_likelihood": None,
+        }
         self.covariance_type = covariance_type
         self.dim = sequences[0].shape[1]
+        if not any(len(sequence) for sequence in sequences):
+            raise ValueError("training sequences contain no observed frames")
         if method == "viterbi":
             # Validate per occurrence: a corpus-sized concatenated copy is only
             # needed by the bootstrap below, and the Viterbi path can avoid it.
@@ -406,9 +428,12 @@ class LeftToRightHMM:
                                     var_floor_ratio=var_floor_ratio,
                                     seed=seed + i),
                     duration=StateDurationStats(0.0, 1.0, len(sequences)))
-            self._train_baum_welch(sequences, voiced, n_components,
-                                   covariance_type, n_iterations,
-                                   var_floor_ratio, seed)
+            self._train_baum_welch(
+                sequences, voiced, n_components, covariance_type,
+                max_iterations, var_floor_ratio, seed,
+                early_stopping=bool(early_stopping),
+                min_iterations=min_iterations,
+                convergence_tol=float(convergence_tol))
             return
 
         # Viterbi path: the iteration-0 segmentation is duration-proportional
@@ -421,10 +446,14 @@ class LeftToRightHMM:
                 gmm=None,  # type: ignore[arg-type]  # filled after iteration 0
                 duration=StateDurationStats(0.0, 1.0, len(sequences)))
 
-        for iteration in range(max(1, n_iterations)):
+        previous_assignments: Optional[List[np.ndarray]] = None
+        previous_parameters: Optional[List[Tuple[np.ndarray, ...]]] = None
+        previous_fit_seeds: List[Optional[int]] = [None] * self.n_states
+        for iteration in range(max_iterations):
             frames_by_state: List[List[np.ndarray]] = [[] for _ in range(self.n_states)]
             voiced_by_state: List[List[np.ndarray]] = [[] for _ in range(self.n_states)]
             runs_by_state: List[List[int]] = [[] for _ in range(self.n_states)]
+            assignments: List[np.ndarray] = []
 
             for index, sequence in enumerate(sequences):
                 if iteration == 0:
@@ -434,6 +463,8 @@ class LeftToRightHMM:
                                      np.diff(boundaries))[:len(sequence)]
                 else:
                     path = self.segment(sequence)
+                if early_stopping:
+                    assignments.append(np.asarray(path, dtype=np.int64).copy())
                 for i in range(self.n_states):
                     where = np.where(path == i)[0]
                     if len(where) == 0:
@@ -444,15 +475,33 @@ class LeftToRightHMM:
                         voiced_by_state[i].append(
                             np.asarray(voiced[index], dtype=bool)[where])
 
+            same_assignments = (
+                bool(early_stopping) and previous_assignments is not None
+                and len(assignments) == len(previous_assignments)
+                and all(np.array_equal(current, previous)
+                        for current, previous in
+                        zip(assignments, previous_assignments)))
+            fit_seeds = previous_fit_seeds.copy() if early_stopping else []
+
             for i in range(self.n_states):
                 frames = self._stack(frames_by_state[i])
                 if len(frames) == 0:
                     continue
+                iteration_seed = seed + 100 * (iteration + 1) + i
+                if (early_stopping and same_assignments
+                        and previous_fit_seeds[i] is not None):
+                    # The exact observations assigned to this state are
+                    # unchanged. Reusing the previous M-step's k-means++ seed
+                    # makes this repeated fit deterministic and preserves its
+                    # initialization behavior without perturbing fixed mode.
+                    iteration_seed = int(previous_fit_seeds[i])
                 self.states[i].gmm = DiagGMM.fit(
                     frames, n_components=n_components,
                     covariance_type=covariance_type,
                     var_floor_ratio=var_floor_ratio,
-                    seed=seed + 100 * (iteration + 1) + i)
+                    seed=iteration_seed)
+                if early_stopping:
+                    fit_seeds[i] = iteration_seed
                 if runs_by_state[i]:
                     logs = np.log(np.maximum(np.array(runs_by_state[i] or [1],
                                                       dtype=np.float64), 1.0))
@@ -468,11 +517,61 @@ class LeftToRightHMM:
                 self._bootstrap_unfitted_states(sequences, n_components,
                                                 covariance_type,
                                                 var_floor_ratio, seed)
+                if early_stopping:
+                    for i, fit_seed in enumerate(fit_seeds):
+                        if fit_seed is None:
+                            fit_seeds[i] = seed + i
 
             means = np.array([np.exp(s.duration.mean) for s in self.states])
             for i in range(self.n_states):
                 self.self_loops[i] = float(np.clip(1.0 - 1.0 / max(means[i], 1.0),
                                                    MIN_SELF_LOOP, MAX_SELF_LOOP))
+            self.training_diagnostics["iterations_performed"] = iteration + 1
+
+            if early_stopping:
+                current_parameters = [
+                    (state.gmm.weights.copy(), state.gmm.means.copy(),
+                     state.gmm.variances.copy())
+                    for state in self.states]
+                parameters_stable = (
+                    same_assignments and previous_parameters is not None
+                    and self._gmm_parameters_stable(
+                        previous_parameters, current_parameters,
+                        float(convergence_tol)))
+                if (same_assignments and parameters_stable
+                        and iteration + 1 >= min_iterations):
+                    self.training_diagnostics["converged"] = True
+                    break
+                previous_assignments = assignments
+                previous_parameters = current_parameters
+                previous_fit_seeds = fit_seeds
+
+    @staticmethod
+    def _gmm_parameters_stable(
+            previous: Sequence[Tuple[np.ndarray, ...]],
+            current: Sequence[Tuple[np.ndarray, ...]], tolerance: float) -> bool:
+        """Use a component-wise relative max norm for successive GMMs.
+
+        Each weight, mean, and variance element must change by at most
+        ``tolerance * max(1, abs(previous_value))``. This avoids a near-zero
+        denominator and keeps the criterion deterministic. Adaptive Viterbi
+        repeats the previous k-means++ seed for unchanged assignments, so the
+        same assigned observations reproduce exactly when the M-step is stable.
+        """
+        if len(previous) != len(current):
+            return False
+        for old_state, new_state in zip(previous, current):
+            if len(old_state) != len(new_state):
+                return False
+            for old, new in zip(old_state, new_state):
+                if old.shape != new.shape:
+                    return False
+                if not np.isfinite(old).all() or not np.isfinite(new).all():
+                    return False
+                scale = np.maximum(1.0, np.abs(old))
+                if np.any(np.abs(new - old) > tolerance * scale):
+                    return False
+        return True
 
     def _bootstrap_unfitted_states(self, sequences: Sequence[np.ndarray],
                                    n_components: int, covariance_type: str,
@@ -498,14 +597,44 @@ class LeftToRightHMM:
                           voiced: Optional[Sequence[np.ndarray]],
                           n_components: int, covariance_type: str,
                           n_iterations: int, var_floor_ratio: float,
-                          seed: int) -> None:
+                          seed: int, early_stopping: bool = True,
+                          min_iterations: int = 2,
+                          convergence_tol: float = 1e-4) -> None:
+        previous_likelihood: Optional[float] = None
         for iteration in range(max(1, n_iterations)):
+            total_likelihood = 0.0
+            for sequence in sequences:
+                if len(sequence) == 0:
+                    continue
+                likelihood = self.log_likelihood(sequence)
+                if not np.isfinite(likelihood):
+                    raise FloatingPointError(
+                        "non-finite Baum-Welch observed-data likelihood")
+                total_likelihood += likelihood
+            if not np.isfinite(total_likelihood):
+                raise FloatingPointError(
+                    "non-finite Baum-Welch total observed-data likelihood")
+            if previous_likelihood is not None and early_stopping:
+                relative_improvement = ((total_likelihood - previous_likelihood)
+                                        / max(abs(previous_likelihood), 1.0))
+                if (iteration >= min_iterations
+                        and 0.0 <= relative_improvement <= convergence_tol):
+                    self.training_diagnostics["converged"] = True
+                    self.training_diagnostics["final_log_likelihood"] = float(
+                        total_likelihood)
+                    break
+            previous_likelihood = total_likelihood
             frames_by_state: List[List[np.ndarray]] = [[] for _ in range(self.n_states)]
             weights_by_state: List[List[np.ndarray]] = [[] for _ in range(self.n_states)]
             voiced_by_state: List[List[np.ndarray]] = [[] for _ in range(self.n_states)]
 
             for index, sequence in enumerate(sequences):
+                if len(sequence) == 0:
+                    continue
                 gamma = self.state_posteriors(sequence)
+                if not np.isfinite(gamma).all():
+                    raise FloatingPointError(
+                        "non-finite Baum-Welch state posterior")
                 for i in range(self.n_states):
                     w = gamma[:, i]
                     active = w > 1e-6
@@ -538,6 +667,21 @@ class LeftToRightHMM:
                     votes = np.concatenate(voiced_by_state[i], axis=0)
                     if len(votes):
                         self.states[i].voiced_prob = float(np.mean(votes))
+            self.training_diagnostics["iterations_performed"] = iteration + 1
+
+        final_likelihood = 0.0
+        for sequence in sequences:
+            if len(sequence) == 0:
+                continue
+            likelihood = self.log_likelihood(sequence)
+            if not np.isfinite(likelihood):
+                raise FloatingPointError(
+                    "non-finite Baum-Welch final observed-data likelihood")
+            final_likelihood += likelihood
+        if not np.isfinite(final_likelihood):
+            raise FloatingPointError(
+                "non-finite Baum-Welch final total likelihood")
+        self.training_diagnostics["final_log_likelihood"] = float(final_likelihood)
 
     @staticmethod
     def _stack(chunks: Sequence[np.ndarray]) -> np.ndarray:
