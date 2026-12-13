@@ -1020,6 +1020,19 @@ class Synthesizer:
         return source
 
 
+def synthesizer_for_model(model, config: Optional[SynthesisConfig] = None,
+                          log=None):
+    """Construct the implementation explicitly matching a model architecture.
+
+    V1 still dispatches to its original ``Synthesizer`` unchanged. The lazy v2
+    import keeps its explicit-duration state allocator isolated from v1 code.
+    """
+    if getattr(model, "architecture", "hmm_v1") == "hsmm_gmm_v2":
+        from hms.core.hsmm_synthesizer import HSMMGMMV2Synthesizer
+        return HSMMGMMV2Synthesizer(model, config, log)
+    return Synthesizer(model, config, log)
+
+
 def synthesize(model: HMSModel, score: labels_module.Score,
                config: Optional[SynthesisConfig] = None,
                default_note: float = 60.0, f0=None,
@@ -1033,5 +1046,5 @@ def synthesize(model: HMSModel, score: labels_module.Score,
     model that turns the render into source-aware synthesis; see
     `Synthesizer.synthesize`.
     """
-    return Synthesizer(model, config, log).synthesize(
+    return synthesizer_for_model(model, config, log).synthesize(
         score, default_note=default_note, f0=f0, source_model=source_model)

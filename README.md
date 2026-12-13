@@ -23,6 +23,30 @@ score (phones, notes, times) ──► duration/state plan ──► HMM state s
                                                         WORLD (f0, sp, ap) ──► waveform
 ```
 
+## Architecture notes
+
+HMS v1 (HMM-GMM) remains the default and synthesis-capable architecture.
+HMS v2 now has an independently selectable corpus trainer and versioned
+HSMM-GMM model format; its scope and mathematical choices are documented in
+[this architecture investigation](docs/hms-v2-hsmm-proposal.md). Select it with
+`training.architecture: hsmm_gmm_v2`. V2 evaluation reports joint Viterbi
+best-path scores (not marginal likelihoods). V2 also has score-driven
+HSMM-GMM synthesis through the shared MLPG and WORLD paths. V1 loading and
+synthesis remain unchanged, and loading never converts v1 models.
+
+To train v2, either set this in `parameters.yaml` or use
+`hms train --architecture hsmm_gmm_v2`:
+
+```yaml
+training:
+  architecture: hsmm_gmm_v2
+  training_method: viterbi
+```
+
+The method is hard EM; `baum_welch` is intentionally rejected for v2. V2
+models can be inspected, evaluated, and synthesized through the score-driven
+HSMM duration allocator and shared MLPG/WORLD path.
+
 ## Design principles
 
 * **No neural networks.** HMM/GMM + WORLD, nothing else.
@@ -554,8 +578,10 @@ documentation tries to explain *why* each piece looks the way it does.
 * One speaker per model; no voice conversion or adaptation yet.
 * The bundled inventory is a small demo set (open vowels and the consonants
   that carry a melody) — extend `phonemes.yaml` for real lyrics.
-* No explicit duration HMM: state durations come from the score (or per-phoneme
-  log-normal statistics when the score has no timing).
+* HMS v1 remains the default architecture. HMS v2 explicit-duration HSMM
+  training, evaluation and score-driven synthesis are available, but duration-
+  context conditioning and segmental forward-backward/soft-EM are not. V2's
+  reported training/evaluation scores are not marginal likelihoods.
 * The `builtin` vocoder is a fallback: it uses a zero-phase magnitude response
   instead of WORLD's minimum-phase impulse response, so build the native
   backend (or install `pyworld`) for the real thing.  The optional `mlsa`

@@ -68,6 +68,9 @@ from hms.core.features import (AcousticFrameSequence, FeatureSpec,
 from hms.core.gv import estimate_global_variance
 from hms.core.hmm import LeftToRightHMM
 from hms.core.model import HMSModel, ModelStats
+from hms.core.hsmm_duration import fit_discrete_lognormal
+from hms.core.hsmm_training import HSMMGMMTrainer
+from hms.core.hsmm_model import HMSHSMMModel
 from hms.core.phonemes import PhonemeSet
 from hms.core.pitch import PitchModel, PitchStats, note_relative_pitch
 from hms.core.pitch_condition import (DEFAULT_BIN_SIZE, KIND_PHONE,
@@ -102,6 +105,13 @@ class TrainingConfig:
     f0_estimation: str = "dio"
     refine_f0: bool = True
     vocoder: str = "auto"
+
+    # -- architecture -----------------------------------------------------
+    architecture: str = "hmm_v1"       # "hmm_v1" | "hsmm_gmm_v2"
+    hsmm_min_duration_samples: int = 2
+    hsmm_duration_prior_strength: float = 5.0
+    hsmm_min_duration: int = 1
+    hsmm_max_duration: Optional[int] = None
 
     # -- model ------------------------------------------------------------
     covariance_type: str = "diag"       # "diag" | "tied"
@@ -162,6 +172,25 @@ class TrainingConfig:
                     raise ValueError("fft_size must be finite")
             except TypeError as exc:
                 raise ValueError("fft_size must be numeric") from exc
+        if self.architecture not in ("hmm_v1", "hsmm_gmm_v2"):
+            raise ValueError("architecture must be 'hmm_v1' or 'hsmm_gmm_v2'")
+        if (isinstance(self.hsmm_min_duration_samples, (bool, np.bool_))
+                or int(self.hsmm_min_duration_samples) != self.hsmm_min_duration_samples
+                or self.hsmm_min_duration_samples < 1):
+            raise ValueError("hsmm_min_duration_samples must be an integer >= 1")
+        if (not np.isfinite(self.hsmm_duration_prior_strength)
+                or self.hsmm_duration_prior_strength < 0):
+            raise ValueError("hsmm_duration_prior_strength must be finite and non-negative")
+        for name, value in (("hsmm_min_duration", self.hsmm_min_duration),
+                            ("hsmm_max_duration", self.hsmm_max_duration)):
+            if value is None and name == "hsmm_max_duration":
+                continue
+            if (isinstance(value, (bool, np.bool_)) or int(value) != value
+                    or value < 1):
+                raise ValueError(f"{name} must be a positive integer")
+        if (self.hsmm_max_duration is not None
+                and self.hsmm_max_duration < self.hsmm_min_duration):
+            raise ValueError("hsmm_max_duration must be >= hsmm_min_duration")
         if self.covariance_type not in ("diag", "tied"):
             raise ValueError("covariance_type must be 'diag' or 'tied'")
         if self.training_method not in ("viterbi", "baum_welch"):
@@ -1400,7 +1429,7 @@ class Trainer:
 
     # -- driver ------------------------------------------------------------
 
-    def train(self) -> HMSModel:
+    def train(self) -> HMSModel | HMSHSMMModel:
         config = self.config
         if not config.label_file:
             raise ValueError("training needs a label file")
@@ -1439,9 +1468,18 @@ class Trainer:
             self, score: labels_module.Score,
             utterances: Sequence[_CachedUtterance], offset: np.ndarray,
             scale: np.ndarray, total_frames: int,
-            vibrato_candidates: Sequence[Tuple[float, float]]) -> HMSModel:
+            vibrato_candidates: Sequence[Tuple[float, float]]) -> HMSModel | HMSHSMMModel:
         config = self.config
         self.log("3/5  building features")
+        if config.architecture == "hsmm_gmm_v2":
+            if config.training_method != "viterbi":
+                raise ValueError("HMS v2 currently supports only viterbi_hard_em; "
+                                 "baum_welch is not implemented")
+            phone_features, phone_voiced, phone_durations = \
+                self._collect_cached_phoneme_data(utterances)
+            return self._train_cached_hsmm(
+                score, phone_features, phone_voiced, phone_durations,
+                offset, scale, total_frames)
         # The cache already contains normalized static+dynamic features. Read
         # one utterance at a time, using only the first (static) block; the
         # target is the mean of within-utterance variances, not the variance
@@ -1592,8 +1630,98 @@ class Trainer:
             },
         )
 
+    def _train_cached_hsmm(
+            self, score: labels_module.Score,
+            features: Dict[str, List[np.ndarray]],
+            voiced: Dict[str, List[np.ndarray]],
+            phone_durations: Dict[str, List[float]], offset: np.ndarray,
+            scale: np.ndarray, total_frames: int) -> HMSHSMMModel:
+        """Train v2 units from corpus-wide cached, label-bounded sequences.
+
+        A per-phone duration prior is initialized from the actual labeled
+        phone-duration corpus by balanced partition into the configured state
+        topology. This is explicit fallback support for states that are sparse
+        or absent in hard alignments; it is not mistaken for observed
+        state-duration samples. The final local state fits remain learned from
+        complete HSMM alignments.
+        """
+        config = self.config
+        units = {}
+        occurrences = sum(len(seqs) for seqs in features.values())
+        covered_frames = sum(sum(len(seq) for seq in seqs)
+                             for seqs in features.values())
+        self.log(f"  v2 corpus units: {len(features)} phones, {occurrences} "
+                 f"occurrences, {covered_frames}/{total_frames} labeled frames")
+        for phone in sorted(features):
+            definition = self.phoneme_set.resolve(phone)
+            if definition is None:
+                continue
+            seqs = features[phone]
+            voice_seqs = voiced[phone]
+            if sum(len(x) for x in seqs) < config.min_phoneme_frames:
+                self.log(f"  ! v2 skipped {phone!r}: below min_phoneme_frames")
+                continue
+            n_states = int(definition.n_states)
+            if n_states < 1:
+                continue
+            # Construct duration-prior observations using only corpus label
+            # lengths, spread across the structural left-to-right topology.
+            # This prior is preserved with provenance and only backs sparse
+            # state duration estimates.
+            prior_samples = [[] for _ in range(n_states)]
+            for length in phone_durations.get(phone, []):
+                length = max(1, int(round(length)))
+                q, r = divmod(length, n_states)
+                for state in range(n_states):
+                    prior_samples[state].append(max(1, q + (state < r)))
+            priors = [fit_discrete_lognormal(np.asarray(items, dtype=np.int64))
+                      for items in prior_samples]
+            trainer = HSMMGMMTrainer(
+                n_states, n_components=int(definition.n_components),
+                covariance_type=config.covariance_type,
+                allow_skip=config.allow_skip,
+                duration_priors=priors,
+                min_duration_samples=config.hsmm_min_duration_samples,
+                duration_prior_strength=config.hsmm_duration_prior_strength,
+                min_durations=config.hsmm_min_duration,
+                max_durations=config.hsmm_max_duration,
+                var_floor_ratio=config.var_floor_ratio,
+                n_iterations=config.n_iterations,
+                early_stopping=config.early_stopping,
+                min_iterations=config.min_iterations,
+                convergence_tol=config.convergence_tol,
+                seed=config.seed + len(units) * 1009)
+            unit = trainer.fit(seqs, voiced=voice_seqs)
+            units[phone] = unit
+            diag = unit.training_diagnostics
+            self.log(f"  {phone}: {n_states} HSMM states, "
+                     f"{diag.iterations_performed} hard-EM iterations; "
+                     f"best-path score={diag.final_best_path_score:.3f}")
+        if not units:
+            raise RuntimeError("no known phoneme data was available for v2 HSMM training")
+        stats = ModelStats(
+            utterances=len(score), frames=int(total_frames),
+            phoneme_occurrences=occurrences,
+            duration_seconds=float(total_frames * self.spec.frame_period / 1000.0),
+            training_method="viterbi_hard_em", n_iterations=config.n_iterations,
+            created=_dt.datetime.now().isoformat(timespec="seconds"),
+            notes=list(score.diagnostics))
+        return HMSHSMMModel(
+            name=str(config.label_file), spec=self.spec,
+            phoneme_set=self.phoneme_set, units=units, offset=offset,
+            scale=scale, stats=stats,
+            duration_model=self.build_duration_model(phone_durations),
+            metadata={"hms_version": __version__, "architecture": "hsmm_gmm_v2",
+                      "label_file": str(config.label_file),
+                      "wav_dir": str(config.wav_dir),
+                      "training_config": {k: (list(v) if isinstance(v, tuple) else v)
+                                          for k, v in vars(config).items()},
+                      "training_method": "viterbi_hard_em",
+                      "score_semantics": "sum of Viterbi best-path scores; not marginal likelihood",
+                      "duration_prior": "balanced partition of observed phone-label durations; fallback only"})
+
 
 def train(config: TrainingConfig, phoneme_set: Optional[PhonemeSet] = None,
-          log=None) -> HMSModel:
+          log=None) -> HMSModel | HMSHSMMModel:
     """Functional entry point used by the CLI."""
     return Trainer(config, phoneme_set, log).train()

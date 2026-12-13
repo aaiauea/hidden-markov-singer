@@ -2,7 +2,11 @@
 
 This document explains what each part of HMS does and why it is built that way.
 It mirrors the module layout: read it top to bottom and you have read the
-system.
+system. The v1 HMM-GMM architecture remains the default and synthesis path
+for legacy models. The independently selectable v2 HSMM-GMM implementation and
+its mathematical choices are documented in the
+[HMS v2 architecture and implementation notes](hms-v2-hsmm-proposal.md).
+V2 uses separate model files and does not change v1 serialization or behavior.
 
 ```
 label file + WAVs
@@ -205,6 +209,59 @@ carries its GMM, a log-duration mean/variance and a voicing probability.
 **Alignment** lives in two places by design: `labels.py` maps label times to
 frame indices, and `hmm.segment` maps frames to states. There is no separate
 alignment module because there is no separate alignment problem.
+
+## HMS v2 corpus acoustic path
+
+V2 is opt-in through `training.architecture: hsmm_gmm_v2`; the default remains
+`hmm_v1`. Both architectures use the same WORLD analysis, label alignment,
+feature normalization, and disk-backed multi-utterance cache. V2 then sends the
+cached, phone-bounded sequences from the real corpus into
+`HSMMGMMTrainer.fit` per observed phone. This is corpus-integrated training, not
+a claim that isolated unit tests substitute for corpus training.
+
+Each phone uses its configured state/component budget. GMM emissions reuse the
+NumPy `DiagGMM` implementation; state-duration PMFs and the normalized
+START/state/END transition topology remain attached to the model through
+inference and `hsmm.yaml` + `hsmm.npz` persistence. Duration fallback priors are
+explicitly initialized from labeled phone lengths partitioned over the state's
+left-to-right positions; unsupported states are recorded rather than hidden.
+Training is Viterbi hard-EM. Evaluation reuses corpus feature extraction and
+reports the sum of phone-bounded joint Viterbi best-path scores, explicitly not
+marginal likelihood. `load_model` dispatches on the separate v2 manifest; it
+does not migrate v1 files. V1 remains synthesis-capable and unchanged. V2 score-driven synthesis uses a
+separate allocator that has no observation matrix: score boundaries fix each
+phone's total frame budget, then a constrained MAP search chooses a legal
+state/duration path from its explicit PMFs and transitions. It does not add the
+phone-total duration prior in score mode. In `duration_mode: model`, the stored
+phone-total model predicts the budget once; the HSMM PMFs then allocate within
+that fixed budget, so they are used conditionally rather than as a second total-
+duration factor. The resulting state statistics go through the shared MLPG,
+FeatureSpec decode and WORLD backend. V2 currently supports score-driven F0 and
+optional vibrato, but not learned pitch deviations, GV/GM, source-aware
+synthesis, segmental forward-backward/soft-EM, duration-context conditioning,
+or class/context backoff.
+
+A matched demo-corpus smoke comparison is available via
+`tools/bench_hsmm_synthesis.py`. It trains both architectures on the same 18
+utterances and scores, identical 22.05 kHz / 5 ms / 8-mcep / 3-band features,
+seed and builtin vocoder, then reports separate objective descriptors (not a
+quality score):
+
+| descriptor | v1 HMM-GMM | v2 HSMM-GMM |
+|---|---:|---:|
+| synthesis frames | 6,422 | 6,422 |
+| output duration | 32.110 s | 32.110 s |
+| median synthesis time (3 renders) | 0.304 s | 0.428 s |
+| score F0 MAE | 0 semitones | 0 semitones |
+| voiced-frame fraction | 0.773 | 0.773 |
+| waveform RMS | 0.0827 | 0.0798 |
+| non-finite audio / SP/AP values | 0 / 0 | 0 / 0 |
+
+The mean absolute log-spectral-power difference between the paired renders was
+0.835 dB. This small generated-corpus run is a functional/runtime comparison,
+not a perceptual evaluation or a claim that either model sounds better; v2 was
+about 1.41x slower to synthesize in this measurement. Re-run the benchmark on
+the target corpus/hardware for meaningful performance numbers.
 
 * **Input validation with line numbers.** `labels.py` reports every problem
   instead of failing downstream or staying silent: unusable rows are dropped

@@ -22,3 +22,6 @@ tools/world_native/World/
 # audio outputs
 out/
 *.out.wav
+
+# Generated blinded v1/v2 evaluation bundle (regenerable with tools/evaluate_hms_listening.py)
+artifacts/hms-phase6/
