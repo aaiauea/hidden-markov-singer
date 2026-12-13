@@ -2,7 +2,7 @@
 
 Run from the repository root with::
 
-    HMS_NO_AUTO_BUILD=1 python hms/benchmarks/adaptive_convergence.py
+    HMS_NO_AUTO_BUILD=1 python -m hms.benchmarks.adaptive_convergence
 
 This microbenchmark uses deterministic synthetic labelled occurrences. Peak
 memory is Python-traced allocation (tracemalloc), not process RSS, so native

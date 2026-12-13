@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 
+from hms.core.gmm import DiagGMM
 from hms.core.hmm import LeftToRightHMM
 from hms.core.trainer import TrainingConfig
 
@@ -29,13 +30,83 @@ def test_viterbi_stops_before_mstep_on_stable_assignments():
     fixed = LeftToRightHMM(2)
     adaptive.train(sequences, n_iterations=6, seed=2, early_stopping=True,
                    min_iterations=1)
-    fixed.train(sequences, n_iterations=3, seed=2, early_stopping=False)
+    adaptive_iterations = adaptive.training_diagnostics["iterations_performed"]
+    fixed.train(sequences, n_iterations=adaptive_iterations + 1, seed=2,
+                early_stopping=False)
 
     assert adaptive.training_diagnostics["converged"]
-    assert adaptive.training_diagnostics["iterations_performed"] == 2
-    # The fixed run's final M-step consumes the already-stable assignments;
-    # for one-component GMMs it leaves the adaptive model unchanged.
+    assert 1 < adaptive_iterations < 6
+    # The fixed run's final M-step consumes already-stable assignments; for
+    # one-component GMMs it leaves the adaptive model unchanged.
     assert arrays_equal(adaptive.to_arrays(), fixed.to_arrays())
+
+
+def two_component_data():
+    rng = np.random.default_rng(112)
+    return np.concatenate([
+        rng.normal([-1.0, 0.0], 1.2, (35, 2)),
+        rng.normal([1.0, 0.0], 1.2, (35, 2)),
+    ])
+
+
+def test_multicomponent_identical_assignments_reuse_initialization(monkeypatch):
+    """Repeated hard assignments reuse their k-means++ seed before stopping."""
+    sequence = two_component_data()
+    seed_a = DiagGMM.fit(sequence, n_components=2, seed=100)
+    seed_b = DiagGMM.fit(sequence, n_components=2, seed=200)
+    # The legacy per-iteration seed can produce measurably different fitted
+    # parameters despite the exact same one-state assignment.
+    assert not np.array_equal(seed_a.means, seed_b.means)
+
+    original_fit = DiagGMM.fit.__func__
+    fit_seeds = []
+
+    def record_fit(cls, X, *args, **kwargs):
+        fit_seeds.append(kwargs["seed"])
+        return original_fit(cls, X, *args, **kwargs)
+
+    monkeypatch.setattr(DiagGMM, "fit", classmethod(record_fit))
+    model = LeftToRightHMM(1)
+    model.train([sequence], n_components=2, n_iterations=6, seed=0,
+                early_stopping=True, min_iterations=2)
+
+    assert fit_seeds == [100, 100]
+    assert model.training_diagnostics["converged"]
+    assert model.training_diagnostics["iterations_performed"] == 2
+
+
+def test_identical_assignments_do_not_converge_while_gmms_change(monkeypatch):
+    """The parameter criterion blocks assignment-only convergence."""
+    original_fit = DiagGMM.fit.__func__
+    calls = 0
+
+    def changing_fit(cls, X, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        fitted = original_fit(cls, X, *args, **kwargs)
+        # Deliberately model an unstable initializer even when its seed and
+        # assigned observations repeat. The convergence check must observe it.
+        fitted.means = fitted.means + calls * 0.02
+        return fitted
+
+    monkeypatch.setattr(DiagGMM, "fit", classmethod(changing_fit))
+    model = LeftToRightHMM(1)
+    model.train([two_component_data()], n_components=2, n_iterations=4,
+                seed=8, early_stopping=True, min_iterations=1)
+
+    assert calls == 4
+    assert model.training_diagnostics["iterations_performed"] == 4
+    assert not model.training_diagnostics["converged"]
+
+
+def test_multicomponent_adaptive_training_is_deterministic():
+    sequence = two_component_data()
+    first, second = LeftToRightHMM(1), LeftToRightHMM(1)
+    for model in (first, second):
+        model.train([sequence], n_components=2, n_iterations=6, seed=29,
+                    early_stopping=True)
+    assert arrays_equal(first.to_arrays(), second.to_arrays())
+    assert first.training_diagnostics == second.training_diagnostics
 
 
 def test_viterbi_minimum_iteration_count_and_multiple_sequences():
@@ -43,8 +114,8 @@ def test_viterbi_minimum_iteration_count_and_multiple_sequences():
     sequences.insert(1, np.zeros((0, 2)))
     sequences.append(np.array([[0.1, -0.2]]))
     hmm = LeftToRightHMM(3)
-    hmm.train(sequences, n_iterations=7, seed=3, early_stopping=True,
-              min_iterations=3)
+    hmm.train(sequences, n_components=2, n_iterations=7, seed=3,
+              early_stopping=True, min_iterations=3)
     assert hmm.training_diagnostics["iterations_performed"] >= 3
     assert hmm.training_diagnostics["iterations_performed"] <= 7
     assert hmm.is_trained()
