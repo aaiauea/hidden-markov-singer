@@ -9,6 +9,9 @@ acoustic:
   vocoder: builtin
 
 training:
+  # Change to hsmm_gmm_v2 to train/save/evaluate/synthesize HSMM-GMM v2.
+  # V1 remains the default; model architecture dispatch is explicit.
+  architecture: hmm_v1
   n_iterations: 2
   training_method: viterbi
   min_phoneme_frames: 20

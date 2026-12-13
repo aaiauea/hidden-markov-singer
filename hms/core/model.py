@@ -826,6 +826,19 @@ class HMSModel:
         return "\n".join(lines)
 
 
-def load_model(directory) -> HMSModel:
-    """Convenience wrapper around :meth:`HMSModel.load`."""
+def load_model(directory):
+    """Load a model through explicit on-disk architecture dispatch.
+
+    V1 keeps its original loader and semantics. V2 has a separate manifest and
+    payload; no migration or implicit HMM-to-HSMM conversion is attempted.
+    """
+    directory = Path(directory)
+    has_v1 = (directory / _MODEL_YAML).exists()
+    has_v2 = (directory / "hsmm.yaml").exists()
+    if has_v1 and has_v2:
+        raise ValueError("model directory contains both v1 and v2 manifests; "
+                         "architecture dispatch is ambiguous")
+    if has_v2:
+        from hms.core.hsmm_model import HMSHSMMModel
+        return HMSHSMMModel.load(directory)
     return HMSModel.load(directory)

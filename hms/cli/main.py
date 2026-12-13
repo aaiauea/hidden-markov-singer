@@ -28,8 +28,8 @@ from hms.config import (build_feature_spec, load_parameters, load_phoneme_set,
 from hms.core import labels as labels_module
 from hms.core.pitch import note_relative_pitch
 from hms.core.pitch_condition import validate_bin_size
-from hms.core.model import HMSModel
-from hms.core.synthesizer import Synthesizer
+from hms.core.model import HMSModel, load_model
+from hms.core.synthesizer import synthesizer_for_model
 from hms.core.trainer import Corpus, Trainer, TrainingConfig
 from hms.data import wavio
 from hms.vocoder import available_backends, get_vocoder
@@ -75,6 +75,7 @@ def _training_config(args) -> TrainingConfig:
     parameters = load_parameters(getattr(args, "config", None))
     config = training_config_from_parameters(parameters)
     overrides = {
+        "architecture": getattr(args, "architecture", None),
         "label_file": getattr(args, "labels", None),
         "wav_dir": getattr(args, "wav_dir", None),
         "n_iterations": getattr(args, "iterations", None),
@@ -258,32 +259,50 @@ def cmd_train(args) -> int:
     _log("\n".join(model.parameter_report()))
     if args.evaluate:
         _log("")
-        _log("training-set likelihood (higher is better):")
-        score = labels_module.load(config.label_file,
-                                   time_unit=config.time_unit,
-                                   frame_period=config.frame_period)
-        corpus = Corpus(score, Path(config.wav_dir or "."),
-                        config.audio_extensions)
-        utter = trainer.analyse_corpus(corpus)
-        offset, scale = trainer.compute_normalization(utter)
-        features, _, _, _ = trainer.collect_phoneme_data(utter, offset, scale)
-        total = 0.0
-        for phone, sequences in features.items():
-            hmm = model.get_hmm(phone)
-            if hmm is None:
-                continue
-            total += sum(hmm.log_likelihood(s) for s in sequences)
-        _log(f"  total log likelihood: {total:,.1f}")
+        if getattr(model, "architecture", "hmm_v1") == "hsmm_gmm_v2":
+            from hms.core.hsmm_evaluate import evaluate_hsmm_models
+            report = evaluate_hsmm_models(
+                [model], config.label_file, config.wav_dir,
+                time_unit=config.time_unit, vocoder=config.vocoder, log=_log)
+            metrics = report["models"][model.name]
+            _log("training-set HSMM Viterbi best-path score "
+                 "(not marginal likelihood): "
+                 f"{metrics['total_viterbi_best_path_score']:,.1f}")
+        else:
+            _log("training-set likelihood (higher is better):")
+            score = labels_module.load(config.label_file,
+                                       time_unit=config.time_unit,
+                                       frame_period=config.frame_period)
+            corpus = Corpus(score, Path(config.wav_dir or "."),
+                            config.audio_extensions)
+            utter = trainer.analyse_corpus(corpus)
+            offset, scale = trainer.compute_normalization(utter)
+            features, _, _, _ = trainer.collect_phoneme_data(utter, offset, scale)
+            total = 0.0
+            for phone, sequences in features.items():
+                hmm = model.get_hmm(phone)
+                if hmm is None:
+                    continue
+                total += sum(hmm.log_likelihood(s) for s in sequences)
+            _log(f"  total log likelihood: {total:,.1f}")
     return 0
 
 
 def cmd_synth(args) -> int:
     parameters = load_parameters(getattr(args, "config", None))
-    model = HMSModel.load(args.model)
+    model = load_model(args.model)
     config = synthesis_config_from_parameters(parameters)
     vibrato = (parameters.get("pitch") or {}).get("vibrato") or {}
     if "enabled" in vibrato:
-        model.pitch_model.vibrato.enabled = bool(vibrato["enabled"])
+        if getattr(model, "architecture", "hmm_v1") == "hmm_v1":
+            model.pitch_model.vibrato.enabled = bool(vibrato["enabled"])
+        else:
+            config.vibrato = bool(vibrato["enabled"])
+    if getattr(model, "architecture", "hmm_v1") == "hsmm_gmm_v2":
+        if vibrato.get("depth_semitones") is not None:
+            config.vibrato_depth = float(vibrato["depth_semitones"])
+        if vibrato.get("rate_hz") is not None:
+            config.vibrato_rate = float(vibrato["rate_hz"])
 
     overrides = {
         "variance_scale": args.variance_scale,
@@ -340,8 +359,9 @@ def cmd_synth(args) -> int:
              f"({source_model.source_backend} backend, "
              f"{source_model.n_context_models} context model(s))")
 
-    synthesizer = Synthesizer(model, config, log=_log)
-    _log(f"model   : {model.name} ({len(model.hmms)} phonemes)")
+    synthesizer = synthesizer_for_model(model, config, log=_log)
+    n_units = len(model.units) if getattr(model, "architecture", "hmm_v1") == "hsmm_gmm_v2" else len(model.hmms)
+    _log(f"model   : {model.name} ({n_units} phonemes)")
     _log(f"backend : {synthesizer.vocoder.name}")
     t0 = time.time()
     result = synthesizer.synthesize(score, f0=external_f0,
@@ -391,7 +411,13 @@ def cmd_evaluate(args) -> int:
     from hms.core.evaluate import evaluate_models
 
     model_dirs = list(dict.fromkeys(args.model))     # de-dup, keep order
-    models = [HMSModel.load(directory) for directory in model_dirs]
+    models = [load_model(directory) for directory in model_dirs]
+    architectures = {getattr(model, "architecture", "hmm_v1") for model in models}
+    if len(architectures) != 1:
+        print("error: evaluation cannot mix HMS v1 and v2 architectures",
+              file=sys.stderr)
+        return 2
+    is_v2 = architectures == {"hsmm_gmm_v2"}
 
     parameters = load_parameters(getattr(args, "config", None))
     # Prefer the models' recorded training time_unit (the first model that
@@ -411,8 +437,14 @@ def cmd_evaluate(args) -> int:
     for model in models:
         _log(f"model  : {model.name} ({model.metadata.get('label_file', '?')})")
     try:
-        report = evaluate_models(models, args.labels, args.wav_dir, log=_log,
-                                 time_unit=time_unit, vocoder=args.vocoder)
+        if is_v2:
+            from hms.core.hsmm_evaluate import evaluate_hsmm_models
+            report = evaluate_hsmm_models(
+                models, args.labels, args.wav_dir, log=_log,
+                time_unit=time_unit, vocoder=args.vocoder)
+        else:
+            report = evaluate_models(models, args.labels, args.wav_dir, log=_log,
+                                     time_unit=time_unit, vocoder=args.vocoder)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -422,20 +454,31 @@ def cmd_evaluate(args) -> int:
     _log(f"evaluated {corpus['utterances']} utterances, "
          f"{corpus['frames']} frames ({corpus['seconds']:.1f} s)")
     _log("")
-    _log(f"{'model':24s} {'LL total':>14s} {'LL/frame':>10s} "
-         f"{'voicing':>9s} {'dur MAE':>10s} {'backoff':>10s}")
-    _log(f"{'':24s} {'':>14s} {'':>10s} "
-         f"{'agree':>9s} {'frames':>10s} {'frames':>10s}")
-    for name, metrics in report["models"].items():
-        _log(f"{name[:24]:24s} "
-             f"{metrics['total_log_likelihood']:>14,.1f} "
-             f"{metrics['log_likelihood_per_frame']:>10.2f} "
-             f"{metrics['voicing_agreement']:>9.3f} "
-             f"{metrics['duration_mae_frames']:>10.2f} "
-             f"{metrics['backoff_frames']:>10d}")
-    _log("")
-    _log("metrics are reported separately on purpose: there is no aggregate "
-         "quality score.")
+    if is_v2:
+        _log(f"{'model':24s} {'Viterbi score':>16s} {'score/frame':>14s} "
+             f"{'covered':>10s} {'impossible':>12s}")
+        for name, metrics in report["models"].items():
+            rate = metrics["viterbi_best_path_score_per_covered_frame"]
+            _log(f"{name[:24]:24s} "
+                 f"{metrics['total_viterbi_best_path_score']:>16,.1f} "
+                 f"{rate if rate is not None else float('nan'):>14.2f} "
+                 f"{metrics['covered_frames']:>10d} "
+                 f"{metrics['impossible_phone_segments']:>12d}")
+        _log("Viterbi best-path scores are not marginal likelihoods.")
+    else:
+        _log(f"{'model':24s} {'LL total':>14s} {'LL/frame':>10s} "
+             f"{'voicing':>9s} {'dur MAE':>10s} {'backoff':>10s}")
+        _log(f"{'':24s} {'':>14s} {'':>10s} "
+             f"{'agree':>9s} {'frames':>10s} {'frames':>10s}")
+        for name, metrics in report["models"].items():
+            _log(f"{name[:24]:24s} "
+                 f"{metrics['total_log_likelihood']:>14,.1f} "
+                 f"{metrics['log_likelihood_per_frame']:>10.2f} "
+                 f"{metrics['voicing_agreement']:>9.3f} "
+                 f"{metrics['duration_mae_frames']:>10.2f} "
+                 f"{metrics['backoff_frames']:>10d}")
+        _log("metrics are reported separately on purpose: there is no aggregate "
+             "quality score.")
     if args.json:
         Path(args.json).write_text(json.dumps(report, indent=2, sort_keys=True),
                                    encoding="utf-8")
@@ -444,7 +487,29 @@ def cmd_evaluate(args) -> int:
 
 
 def cmd_inspect_model(args) -> int:
-    model = HMSModel.load(args.model)
+    model = load_model(args.model)
+    if getattr(model, "architecture", "hmm_v1") != "hmm_v1":
+        payload = {"name": model.name, "architecture": model.architecture,
+                   "stats": model.stats.to_dict(),
+                   "parameter_budget": model.n_free_params,
+                   "feature_spec": model.spec.to_dict(),
+                   "phonemes_modelled": sorted(model.units),
+                   "metadata": model.metadata}
+        if args.json:
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            _log(f"model: {model.name} ({model.architecture})")
+            for line in model.parameter_report():
+                _log(line)
+            if args.phoneme:
+                unit = model.resolve_unit(args.phoneme)
+                if unit is None:
+                    print(f"unknown phoneme: {args.phoneme}", file=sys.stderr)
+                    return 2
+                _log(f"  {args.phoneme}: {unit.n_states} states, "
+                     f"{unit.training_diagnostics.method}; duration distributions "
+                     "are explicit")
+        return 0
     if args.json:
         payload = {
             "name": model.name,
@@ -564,13 +629,20 @@ def cmd_demo(args) -> int:
     if args.score_only:
         _log(f"3/3  skipped synthesis (--score-only); labels: {info['labels']}")
         return 0
-
     _log("3/3  synthesising the corpus back")
     synth_config = synthesis_config_from_parameters(parameters)
     synth_config.seed = args.seed
     if args.vibrato:
         synth_config.vibrato = True
-    synthesizer = Synthesizer(model, synth_config, log=_log)
+    if getattr(model, "architecture", "hmm_v1") == "hsmm_gmm_v2":
+        vibrato = (parameters.get("pitch") or {}).get("vibrato") or {}
+        if "enabled" in vibrato:
+            synth_config.vibrato = bool(vibrato["enabled"])
+        if vibrato.get("depth_semitones") is not None:
+            synth_config.vibrato_depth = float(vibrato["depth_semitones"])
+        if vibrato.get("rate_hz") is not None:
+            synth_config.vibrato_rate = float(vibrato["rate_hz"])
+    synthesizer = synthesizer_for_model(model, synth_config, log=_log)
     score = labels_module.load(info["score"])
     out_wav = out_dir / "demo.wav"
     # render every utterance with a small gap between them (none at the end)
@@ -643,6 +715,8 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--wav-dir", required=True, help="directory of WAVs")
     train.add_argument("--out", required=True, help="model directory")
     train.add_argument("--name", default=None, help="model name")
+    train.add_argument("--architecture", choices=["hmm_v1", "hsmm_gmm_v2"],
+                       default=None, help="acoustic architecture (default: hmm_v1)")
     train.add_argument("--iterations", type=int, default=None,
                        help="maximum embedded training iterations")
     stopping = train.add_mutually_exclusive_group()
