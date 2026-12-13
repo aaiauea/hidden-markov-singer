@@ -45,7 +45,10 @@ training:
   covariance_type: diag     # "tied" shares one covariance per state (small data)
   var_floor_ratio: 0.001    # variance floor, as a fraction of the data variance
   training_method: viterbi  # "viterbi" (robust) or "baum_welch" (textbook)
-  n_iterations: 5
+  n_iterations: 5               # maximum outer iterations
+  early_stopping: true          # stop when assignments / likelihood converge
+  min_iterations: 2             # minimum completed M-steps before stopping
+  convergence_tol: 0.0001       # relative Baum-Welch likelihood improvement
   normalize_scale: true     # per-dimension variance normalisation of features
   min_phoneme_frames: 20    # below this a phoneme is left to the backoff model
   allow_skip: false         # s_i -> s_i+2 transitions

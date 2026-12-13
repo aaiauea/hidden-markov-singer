@@ -79,6 +79,9 @@ def _training_config(args) -> TrainingConfig:
         "wav_dir": getattr(args, "wav_dir", None),
         "n_iterations": getattr(args, "iterations", None),
         "training_method": getattr(args, "method", None),
+        "early_stopping": getattr(args, "early_stopping", None),
+        "min_iterations": getattr(args, "min_iterations", None),
+        "convergence_tol": getattr(args, "convergence_tol", None),
         "covariance_type": getattr(args, "covariance", None),
         "n_mcep": getattr(args, "n_mcep", None),
         "seed": getattr(args, "seed", None),
@@ -102,10 +105,10 @@ def _training_config(args) -> TrainingConfig:
     for key, value in overrides.items():
         if value is not None:
             setattr(config, key, value)
-    # An override applied with setattr bypasses TrainingConfig's validation, so
-    # re-check the one setting whose value defines the model's pitch bins: a
-    # bad bin width is a one-line error now, not a failure after the whole
-    # corpus has been analysed.
+    # Overrides applied with setattr bypass dataclass construction validation.
+    # Re-run the complete validation now so malformed convergence options (or
+    # pitch-bin settings) fail before corpus analysis starts.
+    config.__post_init__()
     config.pitch_conditioning_bin_size = validate_bin_size(
         config.pitch_conditioning_bin_size)
     return config
@@ -641,7 +644,18 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--out", required=True, help="model directory")
     train.add_argument("--name", default=None, help="model name")
     train.add_argument("--iterations", type=int, default=None,
-                       help="embedded-Viterbi iterations")
+                       help="maximum embedded training iterations")
+    stopping = train.add_mutually_exclusive_group()
+    stopping.add_argument("--early-stopping", dest="early_stopping",
+                          action="store_true", default=None,
+                          help="enable adaptive convergence stopping")
+    stopping.add_argument("--no-early-stopping", dest="early_stopping",
+                          action="store_false",
+                          help="always run the configured maximum iterations")
+    train.add_argument("--min-iterations", type=int, default=None,
+                       help="minimum completed updates before convergence stopping")
+    train.add_argument("--convergence-tol", type=float, default=None,
+                       help="Baum-Welch relative likelihood improvement tolerance")
     train.add_argument("--method", default=None,
                        choices=["viterbi", "baum_welch"])
     train.add_argument("--covariance", default=None,
